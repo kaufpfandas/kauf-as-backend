@@ -13,10 +13,36 @@ const bodyParser = require('body-parser')
 const cors       = require('cors')
 const fs         = require('fs')
 const path       = require('path')
+const { MongoClient } = require('mongodb')
 
 const STRIPE_KEY_PLACEHOLDER = 'sk_test_HIER_DEINEN_STRIPE_SECRET_KEY_EINFUEGEN'
 const stripeKey = process.env.STRIPE_SECRET_KEY || STRIPE_KEY_PLACEHOLDER
 const stripe    = require('stripe')(stripeKey)
+
+// ============================================================
+// DATENBANK: MongoDB Atlas – zentrale Produktliste für den
+// Online Shop, damit ALLE Besucher (egal welches Gerät) dieselben
+// Kleinanzeigen sehen, statt jeder Browser seine eigene Version.
+// ============================================================
+const MONGODB_URI = process.env.MONGODB_URI || ''
+let productsCollection = null
+
+async function connectToDatabase() {
+  if (!MONGODB_URI) {
+    console.warn('⚠️  MONGODB_URI ist nicht gesetzt – Produkte werden NICHT zentral gespeichert!')
+    return
+  }
+  try {
+    const client = new MongoClient(MONGODB_URI)
+    await client.connect()
+    const db = client.db('kaufas')
+    productsCollection = db.collection('products')
+    await productsCollection.createIndex({ id: 1 }, { unique: true })
+    console.log('✅ Mit MongoDB verbunden – Produkte werden zentral gespeichert.')
+  } catch (err) {
+    console.error('❌ MongoDB-Verbindung fehlgeschlagen:', err.message)
+  }
+}
 
 const app = express()
 
@@ -35,6 +61,86 @@ app.use((req, res, next) => {
 
 // Statische Dateien ausliefern (index.html, app.js, styles.css)
 app.use(express.static(path.join(__dirname)))
+
+// ============================================================
+// PRODUKT-API: Zentrale Kleinanzeigen-Verwaltung für den Online
+// Shop. Ersetzt die bisherige rein lokale localStorage-Speicherung.
+// ============================================================
+
+// Alle Produkte abrufen (für Shop-Besucher und Admin gleichermaßen)
+app.get('/api/products', async (req, res) => {
+  if (!productsCollection) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  try {
+    const products = await productsCollection.find({}).sort({ createdAtTs: -1 }).toArray()
+    res.json({ ok: true, products })
+  } catch (err) {
+    console.error('/api/products GET Fehler:', err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+// Neues Produkt anlegen (Admin: "Kleinanzeige erstellen")
+app.post('/api/products', async (req, res) => {
+  if (!productsCollection) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  try {
+    const product = req.body
+    if (!product.id) return res.status(400).json({ ok: false, error: 'Produkt-ID fehlt' })
+    await productsCollection.insertOne(product)
+    res.json({ ok: true, product })
+  } catch (err) {
+    console.error('/api/products POST Fehler:', err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+// Produkt aktualisieren (Admin bearbeitet, oder automatische Deaktivierung nach Verkauf)
+app.put('/api/products/:id', async (req, res) => {
+  if (!productsCollection) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  try {
+    const updates = req.body
+    delete updates._id  // MongoDB verwaltet _id selbst, nie von außen überschreiben
+    const result = await productsCollection.updateOne({ id: req.params.id }, { $set: updates })
+    if (result.matchedCount === 0) return res.status(404).json({ ok: false, error: 'Produkt nicht gefunden' })
+    res.json({ ok: true })
+  } catch (err) {
+    console.error('/api/products PUT Fehler:', err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+// Kompletten Kleinanzeigen-Bestand synchronisieren (wird automatisch von der
+// Website aufgerufen, sobald sich im Admin-Bereich etwas an den Produkten ändert –
+// ersetzt den kompletten Bestand in der Datenbank durch den aktuellen Stand)
+app.post('/api/products/sync', async (req, res) => {
+  if (!productsCollection) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  try {
+    const products = Array.isArray(req.body.products) ? req.body.products : []
+    const cleaned = products.map(p => {
+      const copy = { ...p }
+      delete copy._id  // MongoDB vergibt eigene _id, nie von außen übernehmen
+      return copy
+    })
+    await productsCollection.deleteMany({})
+    if (cleaned.length > 0) await productsCollection.insertMany(cleaned)
+    res.json({ ok: true, count: cleaned.length })
+  } catch (err) {
+    console.error('/api/products/sync Fehler:', err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+// Einzelnes Produkt löschen (Admin)
+app.delete('/api/products/:id', async (req, res) => {
+  if (!productsCollection) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  try {
+    const result = await productsCollection.deleteOne({ id: req.params.id })
+    if (result.deletedCount === 0) return res.status(404).json({ ok: false, error: 'Produkt nicht gefunden' })
+    res.json({ ok: true })
+  } catch (err) {
+    console.error('/api/products DELETE Fehler:', err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
 
 // ============================================================
 // STARTUP-PRÜFUNG: Warnt laut und deutlich, falls der Stripe-Key
@@ -504,7 +610,8 @@ app.post('/stripe-webhook', (req, res) => {
 // SERVER STARTEN
 // ============================================================
 const PORT = process.env.PORT || 3000
-app.listen(PORT, () => {
+app.listen(PORT, async () => {
+  await connectToDatabase()
   console.log('')
   console.log('╔══════════════════════════════════════════╗')
   console.log(`║  Kauf & Pfand AS Server läuft auf Port ${PORT}  ║`)
@@ -515,6 +622,8 @@ app.listen(PORT, () => {
     (process.env.STRIPE_WEBHOOK_SECRET ? '✅ JA  ' : '⚠️  NEIN') + '           ║')
   console.log('║  SMTP konfiguriert:   ' +
     (process.env.SMTP_USER ? '✅ JA  ' : '⚠️  Ethereal') + '          ║')
+  console.log('║  Datenbank (Produkte):' +
+    (productsCollection ? '✅ Verbunden' : '❌ NICHT verbunden') + '     ║')
   console.log('╚══════════════════════════════════════════╝')
   checkStripeKeyConfigured()
 })
