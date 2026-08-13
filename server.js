@@ -14,31 +14,35 @@ const cors       = require('cors')
 const fs         = require('fs')
 const path       = require('path')
 const { MongoClient } = require('mongodb')
+const crypto = require('crypto')
 
 const STRIPE_KEY_PLACEHOLDER = 'sk_test_HIER_DEINEN_STRIPE_SECRET_KEY_EINFUEGEN'
 const stripeKey = process.env.STRIPE_SECRET_KEY || STRIPE_KEY_PLACEHOLDER
 const stripe    = require('stripe')(stripeKey)
 
 // ============================================================
-// DATENBANK: MongoDB Atlas – zentrale Produktliste für den
-// Online Shop, damit ALLE Besucher (egal welches Gerät) dieselben
-// Kleinanzeigen sehen, statt jeder Browser seine eigene Version.
+// DATENBANK: MongoDB Atlas – zentrale Speicherung für den
+// Online Shop UND alle Admin-Daten, damit ALLE Geräte (PC, Handy,
+// verschiedene Browser) denselben, aktuellen Stand sehen, statt
+// dass jedes Gerät seine eigene, getrennte Kopie hat.
 // ============================================================
 const MONGODB_URI = process.env.MONGODB_URI || ''
-let productsCollection = null
+const DATA_COLLECTIONS = ['products', 'orders', 'shopOrders', 'requests', 'appointments', 'settings']
+const collections = {}  // z.B. collections.products, collections.orders, ...
 
 async function connectToDatabase() {
   if (!MONGODB_URI) {
-    console.warn('⚠️  MONGODB_URI ist nicht gesetzt – Produkte werden NICHT zentral gespeichert!')
+    console.warn('⚠️  MONGODB_URI ist nicht gesetzt – Daten werden NICHT zentral gespeichert!')
     return
   }
   try {
     const client = new MongoClient(MONGODB_URI)
     await client.connect()
     const db = client.db('kaufas')
-    productsCollection = db.collection('products')
-    await productsCollection.createIndex({ id: 1 }, { unique: true })
-    console.log('✅ Mit MongoDB verbunden – Produkte werden zentral gespeichert.')
+    for (const name of DATA_COLLECTIONS) {
+      collections[name] = db.collection(name)
+    }
+    console.log('✅ Mit MongoDB verbunden – Produkte, Bestellungen, Anfragen & Termine werden zentral gespeichert.')
   } catch (err) {
     console.error('❌ MongoDB-Verbindung fehlgeschlagen:', err.message)
   }
@@ -69,9 +73,9 @@ app.use(express.static(path.join(__dirname)))
 
 // Alle Produkte abrufen (für Shop-Besucher und Admin gleichermaßen)
 app.get('/api/products', async (req, res) => {
-  if (!productsCollection) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  if (!collections.products) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
   try {
-    const products = await productsCollection.find({}).sort({ createdAtTs: -1 }).toArray()
+    const products = await collections.products.find({}).sort({ createdAtTs: -1 }).toArray()
     res.json({ ok: true, products })
   } catch (err) {
     console.error('/api/products GET Fehler:', err)
@@ -81,11 +85,11 @@ app.get('/api/products', async (req, res) => {
 
 // Neues Produkt anlegen (Admin: "Kleinanzeige erstellen")
 app.post('/api/products', async (req, res) => {
-  if (!productsCollection) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  if (!collections.products) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
   try {
     const product = req.body
     if (!product.id) return res.status(400).json({ ok: false, error: 'Produkt-ID fehlt' })
-    await productsCollection.insertOne(product)
+    await collections.products.insertOne(product)
     res.json({ ok: true, product })
   } catch (err) {
     console.error('/api/products POST Fehler:', err)
@@ -95,11 +99,11 @@ app.post('/api/products', async (req, res) => {
 
 // Produkt aktualisieren (Admin bearbeitet, oder automatische Deaktivierung nach Verkauf)
 app.put('/api/products/:id', async (req, res) => {
-  if (!productsCollection) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  if (!collections.products) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
   try {
     const updates = req.body
     delete updates._id  // MongoDB verwaltet _id selbst, nie von außen überschreiben
-    const result = await productsCollection.updateOne({ id: req.params.id }, { $set: updates })
+    const result = await collections.products.updateOne({ id: req.params.id }, { $set: updates })
     if (result.matchedCount === 0) return res.status(404).json({ ok: false, error: 'Produkt nicht gefunden' })
     res.json({ ok: true })
   } catch (err) {
@@ -112,7 +116,7 @@ app.put('/api/products/:id', async (req, res) => {
 // Website aufgerufen, sobald sich im Admin-Bereich etwas an den Produkten ändert –
 // ersetzt den kompletten Bestand in der Datenbank durch den aktuellen Stand)
 app.post('/api/products/sync', async (req, res) => {
-  if (!productsCollection) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  if (!collections.products) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
   try {
     const products = Array.isArray(req.body.products) ? req.body.products : []
     const cleaned = products.map(p => {
@@ -120,8 +124,28 @@ app.post('/api/products/sync', async (req, res) => {
       delete copy._id  // MongoDB vergibt eigene _id, nie von außen übernehmen
       return copy
     })
-    await productsCollection.deleteMany({})
-    if (cleaned.length > 0) await productsCollection.insertMany(cleaned)
+
+    // SICHERHEITSSPERRE: Niemals den kompletten Bestand löschen, wenn die
+    // eingehende Liste leer ist, aber in der Datenbank noch echte Einträge
+    // liegen. Das verhindert, dass ein Fehler im Browser (z.B. Server war
+    // kurz nicht erreichbar, Browserdaten wurden geleert) versehentlich
+    // alle Kleinanzeigen löscht. Ein "alles leeren" muss über gezieltes
+    // einzelnes Löschen erfolgen, nie über diesen Sammel-Endpunkt.
+    const currentCount = await collections.products.countDocuments({})
+    if (cleaned.length === 0 && currentCount > 0) {
+      console.warn(`⚠️  Sync abgelehnt: leere Produktliste erhalten, aber ${currentCount} Produkte in der Datenbank vorhanden. Nichts gelöscht.`)
+      return res.status(409).json({ ok: false, error: `Sicherheitssperre: leere Liste erhalten, aber ${currentCount} Produkte vorhanden. Aus Sicherheitsgründen wurde nichts gelöscht.` })
+    }
+    // Zweite Stufe: auch bei einem Rückgang um mehr als die Hälfte lieber
+    // vorsichtshalber ablehnen, statt möglicherweise unvollständige lokale
+    // Daten als "neuen kompletten Bestand" zu übernehmen.
+    if (currentCount >= 4 && cleaned.length < currentCount / 2) {
+      console.warn(`⚠️  Sync abgelehnt: nur ${cleaned.length} von bisher ${currentCount} Produkten erhalten (mehr als die Hälfte fehlt). Nichts gelöscht.`)
+      return res.status(409).json({ ok: false, error: `Sicherheitssperre: nur ${cleaned.length} von ${currentCount} Produkten erhalten - das sieht nach unvollständigen Daten aus. Aus Sicherheitsgründen wurde nichts geändert. Bitte Seite neu laden und erneut versuchen.` })
+    }
+
+    await collections.products.deleteMany({})
+    if (cleaned.length > 0) await collections.products.insertMany(cleaned)
     res.json({ ok: true, count: cleaned.length })
   } catch (err) {
     console.error('/api/products/sync Fehler:', err)
@@ -131,13 +155,323 @@ app.post('/api/products/sync', async (req, res) => {
 
 // Einzelnes Produkt löschen (Admin)
 app.delete('/api/products/:id', async (req, res) => {
-  if (!productsCollection) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  if (!collections.products) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
   try {
-    const result = await productsCollection.deleteOne({ id: req.params.id })
+    const result = await collections.products.deleteOne({ id: req.params.id })
     if (result.deletedCount === 0) return res.status(404).json({ ok: false, error: 'Produkt nicht gefunden' })
     res.json({ ok: true })
   } catch (err) {
     console.error('/api/products DELETE Fehler:', err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+// ============================================================
+// GENERISCHE DATEN-API: für Bestellungen (Ankauf & Shop), Anfragen
+// und Termine. Funktioniert nach demselben Prinzip wie die Produkt-API
+// oben, aber wiederverwendbar für mehrere Datentypen statt für jeden
+// einzeln Code zu duplizieren. Erlaubt sind nur die Sammlungen aus
+// DATA_COLLECTIONS (siehe oben) - alles andere wird abgelehnt.
+// ============================================================
+function getCollectionOr404(req, res) {
+  const name = req.params.collection
+  if (!DATA_COLLECTIONS.includes(name)) {
+    res.status(404).json({ ok: false, error: 'Unbekannter Datentyp: ' + name })
+    return null
+  }
+  if (!collections[name]) {
+    res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+    return null
+  }
+  return collections[name]
+}
+
+// Kompletten Bestand eines Datentyps abrufen
+app.get('/api/data/:collection', async (req, res) => {
+  const col = getCollectionOr404(req, res)
+  if (!col) return
+  try {
+    const items = await col.find({}).toArray()
+    res.json({ ok: true, items })
+  } catch (err) {
+    console.error(`/api/data/${req.params.collection} GET Fehler:`, err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+// Kompletten Bestand eines Datentyps synchronisieren (ersetzt alles
+// durch den aktuellen Stand aus dem Browser - wird automatisch
+// aufgerufen, sobald sich im Admin-Bereich etwas ändert)
+app.post('/api/data/:collection/sync', async (req, res) => {
+  const col = getCollectionOr404(req, res)
+  if (!col) return
+  try {
+    const items = Array.isArray(req.body.items) ? req.body.items : []
+    const cleaned = items.map(item => {
+      const copy = { ...item }
+      delete copy._id
+      return copy
+    })
+
+    // Gleiche Sicherheitssperre wie bei Produkten: nie den kompletten
+    // Bestand löschen, wenn eine leere oder stark unvollständige Liste
+    // ankommt, aber echte Daten vorhanden sind.
+    const currentCount = await col.countDocuments({})
+    if (cleaned.length === 0 && currentCount > 0) {
+      console.warn(`⚠️  Sync für "${req.params.collection}" abgelehnt: leere Liste erhalten, aber ${currentCount} Einträge vorhanden. Nichts gelöscht.`)
+      return res.status(409).json({ ok: false, error: `Sicherheitssperre: leere Liste erhalten, aber ${currentCount} Einträge vorhanden. Nichts wurde gelöscht.` })
+    }
+    if (currentCount >= 4 && cleaned.length < currentCount / 2) {
+      console.warn(`⚠️  Sync für "${req.params.collection}" abgelehnt: nur ${cleaned.length} von ${currentCount} Einträgen erhalten. Nichts gelöscht.`)
+      return res.status(409).json({ ok: false, error: `Sicherheitssperre: nur ${cleaned.length} von ${currentCount} Einträgen erhalten - sieht nach unvollständigen Daten aus. Nichts wurde geändert.` })
+    }
+
+    await col.deleteMany({})
+    if (cleaned.length > 0) await col.insertMany(cleaned)
+    res.json({ ok: true, count: cleaned.length })
+  } catch (err) {
+    console.error(`/api/data/${req.params.collection}/sync Fehler:`, err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+// EIN einzelnes neues Element hinzufügen, OHNE den restlichen Bestand
+// zu berühren. Wichtig für Kunden, die eine neue Bestellung/Anfrage/
+// Terminanfrage abschicken: der Browser des Kunden kennt nie den
+// kompletten Bestand aller anderen Kunden, deshalb darf hier NICHT
+// der komplette Datensatz ersetzt werden (siehe /sync oben, die ist
+// nur für den Admin-Bereich gedacht, wo der volle Bestand vorher
+// geladen wurde).
+app.post('/api/data/:collection/append', async (req, res) => {
+  const col = getCollectionOr404(req, res)
+  if (!col) return
+  try {
+    const item = { ...req.body.item }
+    delete item._id
+    await col.insertOne(item)
+    res.json({ ok: true })
+  } catch (err) {
+    console.error(`/api/data/${req.params.collection}/append Fehler:`, err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+// EIN einzelnes vorhandenes Element aktualisieren (z.B. Kunde kommt
+// von der Stripe-Zahlung zurück und seine EIGENE Bestellung muss auf
+// "bezahlt" gesetzt werden) - berührt keine anderen Einträge.
+app.post('/api/data/:collection/update-one', async (req, res) => {
+  const col = getCollectionOr404(req, res)
+  if (!col) return
+  try {
+    const { idField, idValue, updates } = req.body
+    if (!idField || idValue === undefined) {
+      return res.status(400).json({ ok: false, error: 'idField/idValue fehlt' })
+    }
+    const cleanUpdates = { ...updates }
+    delete cleanUpdates._id
+    const result = await col.updateOne({ [idField]: idValue }, { $set: cleanUpdates })
+    res.json({ ok: true, matched: result.matchedCount })
+  } catch (err) {
+    console.error(`/api/data/${req.params.collection}/update-one Fehler:`, err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+// ============================================================
+// PREISE (Gold/Silber/Handys/Konsolen): ein einzelnes zentrales
+// Objekt statt einer Liste - eigene, einfache Endpunkte dafür.
+// Damit sieht jeder Kunde auf jedem Gerät sofort die aktuellen,
+// vom Admin festgelegten Ankaufspreise, statt dass sie nur im
+// Browser des Admins gespeichert bleiben.
+// ============================================================
+app.get('/api/prices', async (req, res) => {
+  if (!collections.settings) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  try {
+    const doc = await collections.settings.findOne({ _key: 'prices' })
+    if (!doc) return res.json({ ok: true, prices: null })
+    const { _id, _key, ...prices } = doc
+    res.json({ ok: true, prices })
+  } catch (err) {
+    console.error('/api/prices GET Fehler:', err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+app.post('/api/prices', async (req, res) => {
+  if (!collections.settings) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  try {
+    const prices = req.body.prices || {}
+    delete prices._id
+    await collections.settings.updateOne(
+      { _key: 'prices' },
+      { $set: { _key: 'prices', ...prices } },
+      { upsert: true }
+    )
+    res.json({ ok: true })
+  } catch (err) {
+    console.error('/api/prices POST Fehler:', err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+// ============================================================
+// ADMIN-ZUGANGSDATEN (Benutzername, Passwort, Sicherheitscode,
+// E-Mail, Telefonnummer) - zentral in der Datenbank, damit sie von
+// JEDEM Gerät aus gelten. WICHTIG: Das Passwort wird niemals im
+// Klartext gespeichert oder an den Browser zurückgeschickt - nur
+// ein sicherer "Hash" (eine Art Fingerabdruck) wird gespeichert,
+// und der Vergleich beim Login passiert komplett auf dem Server.
+// ============================================================
+function hashPassword(password, salt) {
+  const useSalt = salt || crypto.randomBytes(16).toString('hex')
+  const hash = crypto.scryptSync(password, useSalt, 64).toString('hex')
+  return { hash, salt: useSalt }
+}
+function verifyPassword(password, salt, expectedHash) {
+  const { hash } = hashPassword(password, salt)
+  // Zeitkonstanter Vergleich, um sogenannte "Timing-Angriffe" zu erschweren
+  const a = Buffer.from(hash, 'hex')
+  const b = Buffer.from(expectedHash, 'hex')
+  if (a.length !== b.length) return false
+  return crypto.timingSafeEqual(a, b)
+}
+
+const DEFAULT_ADMIN_USERNAME = 'admin'
+const DEFAULT_ADMIN_PASSWORD = 'admin123'
+
+async function getAdminCredentials() {
+  if (!collections.settings) return null
+  const doc = await collections.settings.findOne({ _key: 'adminCredentials' })
+  if (!doc) {
+    // Noch nie eingerichtet -> Standard-Zugangsdaten als erste, echte Werte anlegen
+    const { hash, salt } = hashPassword(DEFAULT_ADMIN_PASSWORD)
+    const initial = {
+      _key: 'adminCredentials', username: DEFAULT_ADMIN_USERNAME,
+      passwordHash: hash, passwordSalt: salt,
+      twoFactorCode: '', email: '', phone: ''
+    }
+    await collections.settings.insertOne(initial)
+    return initial
+  }
+  return doc
+}
+
+app.post('/api/admin/login', async (req, res) => {
+  if (!collections.settings) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  try {
+    const { username, password } = req.body
+    const cred = await getAdminCredentials()
+    if (!cred || username !== cred.username || !verifyPassword(password, cred.passwordSalt, cred.passwordHash)) {
+      return res.json({ ok: false, error: 'Benutzername oder Passwort falsch.' })
+    }
+    res.json({ ok: true, needs2FA: !!cred.twoFactorCode })
+  } catch (err) {
+    console.error('/api/admin/login Fehler:', err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+app.post('/api/admin/verify-2fa', async (req, res) => {
+  if (!collections.settings) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  try {
+    const { code } = req.body
+    const cred = await getAdminCredentials()
+    if (!cred || !cred.twoFactorCode || code !== cred.twoFactorCode) {
+      return res.json({ ok: false, error: 'Sicherheitscode falsch.' })
+    }
+    res.json({ ok: true })
+  } catch (err) {
+    console.error('/api/admin/verify-2fa Fehler:', err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+// Zugangsdaten ändern - verlangt IMMER das aktuelle Passwort, damit nicht
+// irgendjemand mit Zugriff auf die Adresse einfach die Zugangsdaten überschreiben kann.
+app.post('/api/admin/change-credentials', async (req, res) => {
+  if (!collections.settings) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  try {
+    const { currentPassword, newUsername, newPassword, new2fa, email, phone, removeTwoFactor } = req.body
+    const cred = await getAdminCredentials()
+    if (!cred || !verifyPassword(currentPassword, cred.passwordSalt, cred.passwordHash)) {
+      return res.json({ ok: false, error: 'Aktuelles Passwort ist falsch.' })
+    }
+    const updates = {}
+    if (newUsername) updates.username = newUsername
+    if (newPassword) {
+      const { hash, salt } = hashPassword(newPassword)
+      updates.passwordHash = hash
+      updates.passwordSalt = salt
+    }
+    if (new2fa) updates.twoFactorCode = new2fa
+    if (removeTwoFactor) updates.twoFactorCode = ''
+    if (email) updates.email = email
+    if (phone) updates.phone = phone
+    await collections.settings.updateOne({ _key: 'adminCredentials' }, { $set: updates })
+    res.json({ ok: true })
+  } catch (err) {
+    console.error('/api/admin/change-credentials Fehler:', err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+// "Zugang vergessen"-Ablauf: Identität über E-Mail + Sicherheitscode (+ Telefon,
+// falls hinterlegt) bestätigen, dann NEUEN Benutzernamen/Passwort setzen -
+// alles serverseitig geprüft, das aktuelle Passwort wird dafür NICHT benötigt.
+app.post('/api/admin/forgot-password', async (req, res) => {
+  if (!collections.settings) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  try {
+    const { email, code, phone, newUsername, newPassword } = req.body
+    const cred = await getAdminCredentials()
+    if (!cred || !cred.email || !cred.twoFactorCode) {
+      return res.json({ ok: false, error: 'Konto-Wiederherstellung ist nicht eingerichtet.' })
+    }
+    if ((email || '').trim().toLowerCase() !== cred.email.trim().toLowerCase()) {
+      return res.json({ ok: false, error: 'E-Mail-Adresse stimmt nicht überein.' })
+    }
+    if ((code || '').trim() !== cred.twoFactorCode) {
+      return res.json({ ok: false, error: 'Sicherheitscode ist nicht korrekt.' })
+    }
+    if (cred.phone) {
+      const normalize = s => (s || '').replace(/[\s\-()]/g, '')
+      if (normalize(phone) !== normalize(cred.phone)) {
+        return res.json({ ok: false, error: 'Telefonnummer stimmt nicht überein.' })
+      }
+    }
+    if (!newUsername && !newPassword) {
+      return res.json({ ok: false, error: 'Bitte neuen Benutzernamen und/oder neues Passwort angeben.' })
+    }
+    const updates = {}
+    if (newUsername) updates.username = newUsername
+    if (newPassword) {
+      const { hash, salt } = hashPassword(newPassword)
+      updates.passwordHash = hash
+      updates.passwordSalt = salt
+    }
+    await collections.settings.updateOne({ _key: 'adminCredentials' }, { $set: updates })
+    res.json({ ok: true })
+  } catch (err) {
+    console.error('/api/admin/forgot-password Fehler:', err)
+    res.status(500).json({ ok: false, error: String(err) })
+  }
+})
+
+// Öffentliche, ungefährliche Teilinfos abrufen (z.B. um im Admin-Bereich
+// anzuzeigen, OB eine E-Mail/Telefonnummer/2FA hinterlegt ist) - gibt NIE
+// das Passwort oder den vollen Sicherheitscode zurück.
+app.get('/api/admin/status', async (req, res) => {
+  if (!collections.settings) return res.status(503).json({ ok: false, error: 'Datenbank nicht verbunden' })
+  try {
+    const cred = await getAdminCredentials()
+    res.json({
+      ok: true,
+      username: cred.username,
+      hasEmail: !!cred.email,
+      hasPhone: !!cred.phone,
+      has2FA: !!cred.twoFactorCode
+    })
+  } catch (err) {
+    console.error('/api/admin/status Fehler:', err)
     res.status(500).json({ ok: false, error: String(err) })
   }
 })
@@ -623,7 +957,7 @@ app.listen(PORT, async () => {
   console.log('║  SMTP konfiguriert:   ' +
     (process.env.SMTP_USER ? '✅ JA  ' : '⚠️  Ethereal') + '          ║')
   console.log('║  Datenbank (Produkte):' +
-    (productsCollection ? '✅ Verbunden' : '❌ NICHT verbunden') + '     ║')
+    (collections.products ? '✅ Verbunden' : '❌ NICHT verbunden') + '     ║')
   console.log('╚══════════════════════════════════════════╝')
   checkStripeKeyConfigured()
 })
